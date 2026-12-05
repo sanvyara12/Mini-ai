@@ -1,4 +1,4 @@
-{
+9{
   "name": "mini-ai-companion",
   "version": "3.0.0",
   "description": "MINI-01 Full-Featured Expressive AI Companion created by Rohit Kumar Kushwaha (Smart Offline Brain + Interactive Animations)",
@@ -7,7 +7,7 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "@google/genai": "^0.1.2",
+    "@google/genai": "^0.1.2","@google/genai@latest"
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "express": "^4.19.2"
