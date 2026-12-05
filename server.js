@@ -30,29 +30,99 @@ const API_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 12000);
 let QA_BANK = [];
 const EXACT_QA_MAP = new Map();
 const TOKEN_INDEX = new Map();
+const KEYWORD_INDEX = new Map();
+
+const STOP_WORDS = new Set([
+  'ka', 'ki', 'ke', 'ko', 'se', 'me', 'mein', 'par', 'pe', 'hai', 'hain', 'ho',
+  'h', 'tha', 'thi', 'the', 'to', 'aur', 'ya', 'ek', 'ye', 'yeh', 'wo', 'woh',
+  'is', 'us', 'unka', 'unki', 'unke', 'mera', 'meri', 'mere', 'tumhara', 'tumhari',
+  'tumhare', 'apna', 'apni', 'apne', 'do', 'de', 'di', 'lo', 'le', 'li', 'kar',
+  'karke', 'karna', 'karne', 'kya', 'kyu', 'kyun', 'kab', 'kahan', 'kaun', 'yrr', 'yaar'
+]);
+
+const HINGLISH_REPLACEMENTS = [
+  [/\bky\b/g, 'kya'],
+  [/\bkyaa+\b/g, 'kya'],
+  [/\bbnwa\b|\bbnwao\b|\bbnwana\b/g, 'banwa'],
+  [/\bkonsa\b|\bkonsi\b|\bkaunsa\b/g, 'kaun si'],
+  [/\bnhi\b|\bnah\b|\bnaii\b/g, 'nahi'],
+  [/\bpta\b|\bptaa\b/g, 'pata'],
+  [/\bchl\b|\bchlta\b|\bchlti\b/g, 'chal'],
+  [/\bsochti\b|\bsochta\b/g, 'soch'],
+  [/\bkr\b|\bkro\b|\bkri\b/g, 'kar']
+];
 
 function normalizeText(str) {
-  return String(str || '')
+  let out = String(str || '')
     .toLowerCase()
-    .replace(/[?!.,;:'"()\-]/g, ' ')
+    .replace(/[?!.,;:'"()\-]/g, ' ');
+
+  for (const [pattern, replacement] of HINGLISH_REPLACEMENTS) {
+    out = out.replace(pattern, replacement);
+  }
+
+  return out
     .replace(/\s+/g, ' ')
     .trim();
 }
 
+function getMeaningfulTokens(normStr) {
+  return normStr
+    .split(' ')
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+}
+
+function addToIndex(indexMap, key, idx) {
+  if (!key) return;
+  if (!indexMap.has(key)) indexMap.set(key, []);
+  const bucket = indexMap.get(key);
+  if (bucket.length < 600 && !bucket.includes(idx)) {
+    bucket.push(idx);
+  }
+}
+
 function loadQaBank() {
   try {
+    QA_BANK = [];
+    EXACT_QA_MAP.clear();
+    TOKEN_INDEX.clear();
+    KEYWORD_INDEX.clear();
+
     if (fs.existsSync(QA_BANK_FILE)) {
-      QA_BANK = JSON.parse(fs.readFileSync(QA_BANK_FILE, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(QA_BANK_FILE, 'utf8'));
+      QA_BANK = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.data)
+        ? parsed.data
+        : Array.isArray(parsed?.qa)
+        ? parsed.qa
+        : [];
+
       QA_BANK.forEach((entry, idx) => {
-        const norm = normalizeText(entry.q);
-        if (norm) EXACT_QA_MAP.set(norm, entry);
-        const tokens = norm.split(' ').filter((w) => w.length > 2);
-        tokens.forEach((tok) => {
-          if (!TOKEN_INDEX.has(tok)) TOKEN_INDEX.set(tok, []);
-          const bucket = TOKEN_INDEX.get(tok);
-          if (bucket.length < 400) bucket.push(idx);
-        });
+        if (!entry || !Array.isArray(entry.replies) || entry.replies.length === 0) return;
+
+        const normQ = normalizeText(entry.q);
+        if (normQ && !EXACT_QA_MAP.has(normQ)) {
+          EXACT_QA_MAP.set(normQ, entry);
+        }
+
+        const qTokens = getMeaningfulTokens(normQ);
+        qTokens.forEach((tok) => addToIndex(TOKEN_INDEX, tok, idx));
+
+        if (Array.isArray(entry.keywords)) {
+          entry.keywords.forEach((kw) => {
+            const normKw = normalizeText(kw);
+            if (!normKw) return;
+            if (!EXACT_QA_MAP.has(normKw)) {
+              EXACT_QA_MAP.set(normKw, entry);
+            }
+            addToIndex(KEYWORD_INDEX, normKw, idx);
+            getMeaningfulTokens(normKw).forEach((tok) => addToIndex(TOKEN_INDEX, tok, idx));
+          });
+        }
       });
+
       console.log(`📚 Loaded ${QA_BANK.length} Q&A entries into Smart Brain.`);
     }
   } catch (e) {
@@ -130,42 +200,81 @@ function tryMathEval(msg) {
   return null;
 }
 
-function searchQaBank(msg) {
+function searchQaBank(msg, threshold = 0.45) {
   const norm = normalizeText(msg);
-  if (!norm) return null;
+  if (!norm || QA_BANK.length === 0) return null;
 
-  // 1. Exact match
+  // 1. Exact match on normalized question or keyword
   if (EXACT_QA_MAP.has(norm)) {
     const hit = EXACT_QA_MAP.get(norm);
     return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL' };
   }
 
-  // 2. Token overlap scoring
-  const tokens = norm.split(' ').filter((w) => w.length > 2);
+  const tokens = getMeaningfulTokens(norm);
   if (tokens.length === 0) return null;
 
-  const scores = new Map();
+  const candidateIndices = new Set();
   tokens.forEach((tok) => {
     const matches = TOKEN_INDEX.get(tok);
-    if (matches) {
-      matches.forEach((idx) => {
-        scores.set(idx, (scores.get(idx) || 0) + 1);
-      });
-    }
+    if (matches) matches.forEach((idx) => candidateIndices.add(idx));
   });
+
+  if (KEYWORD_INDEX.has(norm)) {
+    KEYWORD_INDEX.get(norm).forEach((idx) => candidateIndices.add(idx));
+  }
 
   let bestIdx = -1;
   let bestScore = 0;
-  for (const [idx, score] of scores.entries()) {
-    const candidateTokens = normalizeText(QA_BANK[idx].q).split(' ').filter((w) => w.length > 2);
-    const ratio = score / Math.max(tokens.length, candidateTokens.length);
-    if (ratio > bestScore) {
-      bestScore = ratio;
+
+  for (const idx of candidateIndices) {
+    const entry = QA_BANK[idx];
+    if (!entry || !Array.isArray(entry.replies) || entry.replies.length === 0) continue;
+
+    const normQ = normalizeText(entry.q);
+    const qTokens = getMeaningfulTokens(normQ);
+    const kwList = Array.isArray(entry.keywords) ? entry.keywords.map((k) => normalizeText(k)).filter(Boolean) : [];
+
+    let score = 0;
+
+    // Substring match check
+    if (normQ && (normQ.includes(norm) || norm.includes(normQ))) {
+      score = Math.max(score, 0.82);
+    }
+
+    // Token overlap score
+    if (qTokens.length > 0) {
+      const qTokenSet = new Set(qTokens);
+      const overlap = tokens.filter((t) => qTokenSet.has(t)).length;
+      const union = new Set([...tokens, ...qTokens]).size;
+      if (overlap > 0 && union > 0) {
+        const jaccard = overlap / union;
+        const coverage = overlap / tokens.length;
+        score = Math.max(score, jaccard * 0.55 + coverage * 0.45);
+      }
+    }
+
+    // Keyword match boost
+    if (kwList.length > 0) {
+      let kwHits = 0;
+      for (const kw of kwList) {
+        if (norm === kw) {
+          score = Math.max(score, 0.9);
+        } else if (norm.includes(kw) || tokens.some((t) => kw.split(' ').includes(t))) {
+          kwHits++;
+        }
+      }
+      if (kwHits > 0) {
+        score = Math.max(score, Math.min(0.92, 0.5 + kwHits * 0.2));
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
       bestIdx = idx;
     }
   }
 
-  if (bestIdx !== -1 && bestScore >= 0.5) {
+  if (bestIdx !== -1 && bestScore >= threshold) {
     const hit = QA_BANK[bestIdx];
     return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL' };
   }
@@ -204,7 +313,7 @@ function callWithTimeout(promise, ms) {
   });
 }
 
-// Smart Offline Brain with 20,000+ Q&A + Live Time/Date/Math + Natural Human Voice Output
+// Smart Offline Brain with 20,000+ Q&A + Live Time/Date/Math + Strict "Mujhe nhi pta" on unknown queries
 function offlineSmartBrain(msg) {
   const q = msg.toLowerCase().trim();
   const profile = getProfile();
@@ -282,8 +391,8 @@ function offlineSmartBrain(msg) {
     };
   }
 
-  // 5. Search 20,000+ Human Q&A Dataset
-  const bankHit = searchQaBank(msg);
+  // 5. Search 20,000+ Human Q&A Dataset (similar/fuzzy match)
+  const bankHit = searchQaBank(msg, 0.45);
   if (bankHit) {
     const personalizedReply = profile.userName && Math.random() > 0.45
       ? `${profile.userName}, ${bankHit.reply.charAt(0).toLowerCase()}${bankHit.reply.slice(1)}`
@@ -294,16 +403,10 @@ function offlineSmartBrain(msg) {
     };
   }
 
-  // 6. Natural Human Fallback
+  // 6. Data mein na mile to seedha "Mujhe nhi pta"
   return {
-    reply: formatForHumanVoice(
-      pickRandom([
-        `Haanji ${namePrefix}main poori dhyan se sun rahi hoon! Thoda aur batao, phir dono milke masti aur smart baatein karte hain.`,
-        `Achha sawal hai ${namePrefix}dil se jeena aur thodi si muskurahat rakhna, yahi best tareeka hai. Aur batao kya chal raha hai?`,
-        `Interesting baat hai ${namePrefix}tumse baat karke sach mein maza aata hai! Aage bolo kya scene hai?`
-      ])
-    ),
-    mood: 'WINK'
+    reply: 'Mujhe nhi pta',
+    mood: 'IDLE'
   };
 }
 
@@ -410,7 +513,7 @@ Tumhe HAMESHA sirf valid JSON format mein jawab dena hai, jisme do fields hon:
       : 'PLAYFUL';
     const rawReply = typeof parsedData.reply === 'string' && parsedData.reply.trim()
       ? parsedData.reply.trim()
-      : 'Haanji! Bolo kya baat hai?';
+      : 'Mujhe nhi pta';
 
     const reply = formatForHumanVoice(rawReply);
 
@@ -426,6 +529,6 @@ Tumhe HAMESHA sirf valid JSON format mein jawab dena hai, jisme do fields hon:
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`🚀 MINI AI Server chal raha hai: http://localhost:${PORT}`);
-  console.log(`🧠 Brain Mode: ${ai ? `Gemini LLM + ${QA_BANK.length} Q&A Smart Fallback` : `100% Smart Offline Brain (${QA_BANK.length} Q&A)`}`);
+  console.log(`MINI AI Server chal raha hai`);
+  console.log(` Brain Mode: ${ai ? `Gemini LLM + ${QA_BANK.length} Q&A Smart Fallback` : `100% Smart Offline Brain (${QA_BANK.length} Q&A)`}`);
 });
