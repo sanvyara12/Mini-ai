@@ -203,7 +203,7 @@ function tryMathEval(msg) {
   return null;
 }
 
-function searchQaBank(msg, threshold = 0.65) {
+function searchQaBank(msg, threshold = 0.35) {
   const norm = normalizeText(msg);
   if (!norm || QA_BANK.length === 0) return null;
 
@@ -211,7 +211,7 @@ function searchQaBank(msg, threshold = 0.65) {
   if (EXACT_QA_MAP.has(norm)) {
     const hit = EXACT_QA_MAP.get(norm);
     console.log(`✅ Exact Matched: "${msg}" -> "${hit.q}" (Score: 1.00)`);
-    return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL', matchedQ: hit.q, score: 1 };
+    return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL' };
   }
 
   const tokens = getMeaningfulTokens(norm);
@@ -226,6 +226,10 @@ function searchQaBank(msg, threshold = 0.65) {
     if (matches) matches.forEach((idx) => candidateIndices.add(idx));
   });
 
+  if (KEYWORD_INDEX.has(norm)) {
+    KEYWORD_INDEX.get(norm).forEach((idx) => candidateIndices.add(idx));
+  }
+
   let bestIdx = -1;
   let bestScore = 0;
 
@@ -235,15 +239,38 @@ function searchQaBank(msg, threshold = 0.65) {
 
     const normQ = normalizeText(entry.q);
     const qTokens = getMeaningfulTokens(normQ);
-    if (qTokens.length === 0) continue;
+    const kwList = Array.isArray(entry.keywords)
+      ? entry.keywords.map((k) => normalizeText(k)).filter(Boolean)
+      : [];
 
-    const qTokenSet = new Set(qTokens);
-    const overlap = tokens.filter((t) => qTokenSet.has(t)).length;
-    if (overlap === 0) continue;
+    let score = 0;
 
-    const userCoverage = overlap / tokens.length;
-    const bankCoverage = overlap / qTokens.length;
-    const score = (userCoverage + bankCoverage) / 2;
+    if (normQ && (normQ.includes(norm) || norm.includes(normQ))) {
+      score = Math.max(score, 0.78);
+    }
+
+    if (qTokens.length > 0) {
+      const qTokenSet = new Set(qTokens);
+      let overlap = 0;
+      for (const t of tokens) {
+        if (qTokenSet.has(t) || qTokens.some((qt) => qt.startsWith(t) || t.startsWith(qt))) {
+          overlap++;
+        }
+      }
+      if (overlap > 0) {
+        const userCoverage = overlap / tokens.length;
+        const jaccard = overlap / new Set([...tokens, ...qTokens]).size;
+        score = Math.max(score, userCoverage * 0.65 + jaccard * 0.35);
+      }
+    }
+
+    if (kwList.length > 0) {
+      for (const kw of kwList) {
+        if (norm === kw || norm.includes(kw)) {
+          score = Math.max(score, 0.75);
+        }
+      }
+    }
 
     if (score > bestScore) {
       bestScore = score;
@@ -254,7 +281,7 @@ function searchQaBank(msg, threshold = 0.65) {
   if (bestIdx !== -1 && bestScore >= threshold) {
     const hit = QA_BANK[bestIdx];
     console.log(`✅ Matched: "${msg}" -> "${hit.q}" (Score: ${bestScore.toFixed(2)})`);
-    return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL', matchedQ: hit.q, score: bestScore };
+    return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL' };
   }
 
   console.log(`❌ No match for: "${msg}" (Best score: ${bestScore.toFixed(2)})`);
@@ -337,8 +364,8 @@ function offlineSmartBrain(msg) {
     };
   }
 
-  // 5. Search Q&A Dataset (strict match)
-  const bankHit = searchQaBank(msg, 0.65);
+  // 5. Search Q&A Dataset (similar/fuzzy match)
+  const bankHit = searchQaBank(msg, 0.35);
   if (bankHit) {
     return {
       reply: formatForHumanVoice(bankHit.reply),
