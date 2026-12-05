@@ -253,7 +253,7 @@ Tumhe HAMESHA sirf valid JSON format mein jawab dena hai, jisme do fields hon:
     formattedContents.push({ role: 'user', parts: [{ text: message }] });
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       contents: formattedContents,
       config: {
         systemInstruction: dynamicSystemInstruction,
