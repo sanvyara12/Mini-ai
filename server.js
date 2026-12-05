@@ -7,12 +7,13 @@ const { GoogleGenAI } = require('@google/genai');
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 const DATA_DIR = path.join(__dirname, 'data');
 const MEMORY_FILE = path.join(DATA_DIR, 'memory.json');
 const PROFILE_FILE = path.join(DATA_DIR, 'profile.json');
+const QA_BANK_FILE = path.join(DATA_DIR, 'qa_bank.json');
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(MEMORY_FILE)) fs.writeFileSync(MEMORY_FILE, JSON.stringify([], null, 2));
@@ -22,6 +23,43 @@ const ALLOWED_MOODS = ['PLAYFUL', 'LAUGH', 'SHOCKED', 'WINK', 'LOVE', 'SLEEPY', 
 
 const apiKey = (process.env.GEMINI_API_KEY || '').trim();
 const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+const API_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 12000);
+
+// Load 20,000+ Q&A Bank into memory with fast lookup index
+let QA_BANK = [];
+const EXACT_QA_MAP = new Map();
+const TOKEN_INDEX = new Map();
+
+function normalizeText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[?!.,;:'"()\-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function loadQaBank() {
+  try {
+    if (fs.existsSync(QA_BANK_FILE)) {
+      QA_BANK = JSON.parse(fs.readFileSync(QA_BANK_FILE, 'utf8'));
+      QA_BANK.forEach((entry, idx) => {
+        const norm = normalizeText(entry.q);
+        if (norm) EXACT_QA_MAP.set(norm, entry);
+        const tokens = norm.split(' ').filter((w) => w.length > 2);
+        tokens.forEach((tok) => {
+          if (!TOKEN_INDEX.has(tok)) TOKEN_INDEX.set(tok, []);
+          const bucket = TOKEN_INDEX.get(tok);
+          if (bucket.length < 400) bucket.push(idx);
+        });
+      });
+      console.log(`📚 Loaded ${QA_BANK.length} Q&A entries into Smart Brain.`);
+    }
+  } catch (e) {
+    console.error('Failed to load qa_bank.json:', e.message);
+  }
+}
+loadQaBank();
 
 function getProfile() {
   try {
@@ -38,13 +76,26 @@ function saveProfile(data) {
   } catch (e) {}
 }
 
+function pickRandom(list) {
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+// Make text sound natural for TTS / human voice (remove emojis/symbols that TTS reads awkwardly)
+function formatForHumanVoice(text) {
+  return String(text || '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+([,!?।.])/g, '$1')
+    .trim();
+}
+
 function extractUserName(msg) {
   const patterns = [
-    /mera naam ([a-zA-Zऀ-ॿ]+)\s*(hai|h)?/i,
+    /mera naam ([a-zA-Z\u0900-\u097F]+)\s*(hai|h)?/i,
     /my name is ([a-zA-Z]+)/i,
     /i am ([a-zA-Z]+)/i,
     /call me ([a-zA-Z]+)/i,
-    /mujhe ([a-zA-Zऀ-ॿ]+) bulao/i
+    /mujhe ([a-zA-Z\u0900-\u097F]+) bulao/i
   ];
   for (const regex of patterns) {
     const match = msg.match(regex);
@@ -79,18 +130,92 @@ function tryMathEval(msg) {
   return null;
 }
 
-// Upgraded Smart Offline Brain (Memory + Live Time/Date + Math + Expressions)
+function searchQaBank(msg) {
+  const norm = normalizeText(msg);
+  if (!norm) return null;
+
+  // 1. Exact match
+  if (EXACT_QA_MAP.has(norm)) {
+    const hit = EXACT_QA_MAP.get(norm);
+    return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL' };
+  }
+
+  // 2. Token overlap scoring
+  const tokens = norm.split(' ').filter((w) => w.length > 2);
+  if (tokens.length === 0) return null;
+
+  const scores = new Map();
+  tokens.forEach((tok) => {
+    const matches = TOKEN_INDEX.get(tok);
+    if (matches) {
+      matches.forEach((idx) => {
+        scores.set(idx, (scores.get(idx) || 0) + 1);
+      });
+    }
+  });
+
+  let bestIdx = -1;
+  let bestScore = 0;
+  for (const [idx, score] of scores.entries()) {
+    const candidateTokens = normalizeText(QA_BANK[idx].q).split(' ').filter((w) => w.length > 2);
+    const ratio = score / Math.max(tokens.length, candidateTokens.length);
+    if (ratio > bestScore) {
+      bestScore = ratio;
+      bestIdx = idx;
+    }
+  }
+
+  if (bestIdx !== -1 && bestScore >= 0.5) {
+    const hit = QA_BANK[bestIdx];
+    return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL' };
+  }
+
+  return null;
+}
+
+function parseModelJson(rawText) {
+  if (!rawText || typeof rawText !== 'string') {
+    throw new Error('Empty response from Gemini');
+  }
+  const cleaned = rawText
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  return JSON.parse(cleaned);
+}
+
+function callWithTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Gemini request timed out after ${ms}ms`));
+    }, ms);
+
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+// Smart Offline Brain with 20,000+ Q&A + Live Time/Date/Math + Natural Human Voice Output
 function offlineSmartBrain(msg) {
-  const q = msg.toLowerCase();
+  const q = msg.toLowerCase().trim();
   const profile = getProfile();
 
-  // 1. User Name Detection & Memory
+  // 1. Name Memory
   const detectedName = extractUserName(msg);
   if (detectedName) {
     saveProfile({ userName: detectedName });
     return {
-      reply: `Aww, ${detectedName}! Kitna pyaara naam hai! Main tumhara naam hamesha yaad rakhungi!`,
-      mood: "LOVE",
+      reply: `Ooh ${detectedName}... ab to yeh naam seedha mere dil mein save ho gaya! Bhoolne ka to sawal hi nahi.`,
+      mood: 'LOVE',
       userName: detectedName
     };
   }
@@ -98,15 +223,14 @@ function offlineSmartBrain(msg) {
   if (q.includes('mera naam kya') || q.includes('my name') || q.includes('mujhe janti ho') || q.includes('pehchanti ho')) {
     if (profile.userName) {
       return {
-        reply: `Haanji bilkul! Tumhara naam ${profile.userName} hai, main kaise bhool sakti hoon!`,
-        mood: "WINK"
-      };
-    } else {
-      return {
-        reply: "Abhi tak tumne apna naam nahi bataya! Bolo 'Mera naam ... hai', main yaad kar lungi!",
-        mood: "PLAYFUL"
+        reply: `Haanji bilkul ${profile.userName}! Tumhara naam bhool jaana itna aasaan thodi hai mere liye.`,
+        mood: 'WINK'
       };
     }
+    return {
+      reply: `Abhi tak tumne apna naam nahi bataya hai! Bolo mera naam yeh hai, main turant yaad kar lungi.`,
+      mood: 'PLAYFUL'
+    };
   }
 
   const namePrefix = profile.userName ? `${profile.userName}, ` : '';
@@ -114,27 +238,38 @@ function offlineSmartBrain(msg) {
   // 2. Creator Identity
   if (q.includes('kisne banaya') || q.includes('creator') || q.includes('owner') || q.includes('kiski ai') || q.includes('banaya hai') || q.includes('rohit')) {
     return {
-      reply: `${namePrefix}mujhe Rohit Kumar Kushwaha ne banaya hai! Unhone mujhe itna pyaara aur expressive banaya hai ki main hamesha tumhare saath reh sakoon.`,
-      mood: "LOVE"
+      reply: `${namePrefix}mujhe Rohit Kumar Kushwaha ne banaya hai! Unhone mujhe smart, cute aur thoda sa naughty banakar tumhare paas bheja hai.`,
+      mood: 'LOVE'
     };
   }
 
-  // 3. Live Time, Date & Day
+  // 3. Live Time & Date (IST)
   if (q.includes('time') || q.includes('samay') || q.includes('baje')) {
     const now = new Date();
-    const timeStr = now.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });
+    const timeStr = now.toLocaleTimeString('en-IN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+      timeZone: 'Asia/Kolkata'
+    });
     return {
-      reply: `${namePrefix}abhi ${timeStr} ho rahe hain!`,
-      mood: "PLAYFUL"
+      reply: `${namePrefix}abhi ${timeStr} ho rahe hain... itni der se kya soch rahe ho?`,
+      mood: 'WINK'
     };
   }
 
   if (q.includes('date') || q.includes('tarikh') || q.includes('din') || q.includes('day') || q.includes('aaj kya')) {
     const now = new Date();
-    const dateStr = now.toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+    const dateStr = now.toLocaleDateString('en-IN', {
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+      timeZone: 'Asia/Kolkata'
+    });
     return {
-      reply: `${namePrefix}aaj ${dateStr} hai!`,
-      mood: "WINK"
+      reply: `${namePrefix}aaj ${dateStr} hai! Din to mast hai, bas tumhari thodi aur masti baaki hai.`,
+      mood: 'PLAYFUL'
     };
   }
 
@@ -142,56 +277,34 @@ function offlineSmartBrain(msg) {
   const mathAns = tryMathEval(msg);
   if (mathAns !== null) {
     return {
-      reply: `${namePrefix}iska jawab ${mathAns} hoga! Dekha meri math kitni fast hai!`,
-      mood: "WINK"
+      reply: `${namePrefix}iska jawab ${mathAns} hoga! Dekha, dimaag bhi tez hai aur style bhi.`,
+      mood: 'WINK'
     };
   }
 
-  // 5. Identity & Emotions
-  if (q.includes('naam') || q.includes('who are you') || q.includes('kaun ho')) {
+  // 5. Search 20,000+ Human Q&A Dataset
+  const bankHit = searchQaBank(msg);
+  if (bankHit) {
+    const personalizedReply = profile.userName && Math.random() > 0.45
+      ? `${profile.userName}, ${bankHit.reply.charAt(0).toLowerCase()}${bankHit.reply.slice(1)}`
+      : bankHit.reply;
     return {
-      reply: `Mera naam MINI hai! Main Rohit Kumar Kushwaha ki banayi hui expressive AI companion hoon.`,
-      mood: "WINK"
+      reply: formatForHumanVoice(personalizedReply),
+      mood: bankHit.mood
     };
   }
-  if (q.includes('joke') || q.includes('haso') || q.includes('laugh') || q.includes('funny') || q.includes('haha')) {
-    const jokes = [
-      `${namePrefix}ek baar teacher ne pucha: 'Bijli kahan se aati hai?' Student bola: 'Mama ke ghar se, kyunki jab jaati hai to papa kehte hain—saalo ne phir kaat di!' Hahaha!`,
-      `${namePrefix}doctor: 'Tumhari ek kidney fail ho gayi hai.' Patient rone laga, phir bola: 'Saab, kitne marks se fail hui hai?' Hahaha!`
-    ];
-    return { reply: jokes[Math.floor(Math.random() * jokes.length)], mood: "LAUGH" };
-  }
-  if (q.includes('tease') || q.includes('chidha') || q.includes('blep')) {
-    return { reply: `Bleeeh! ${namePrefix}main tumse zyada smart aur cute hoon, pakad ke dikhao!`, mood: "TEASE" };
-  }
-  if (q.includes('gussa') || q.includes('angry') || q.includes('naraz') || q.includes('hate')) {
-    return { reply: `Hmph! ${namePrefix}mujhse gussa mat ho warna main muh phula lungi! Jaldi se sorry bolo!`, mood: "ANGRY" };
-  }
-  if (q.includes('sad') || q.includes('dukhi') || q.includes('cry') || q.includes('rona') || q.includes('udaas')) {
-    return { reply: `Arey ${namePrefix}udaas mat ho na... main hoon na tumhare saath! Sab theek ho jayega, ek pyaari si smile do please.`, mood: "SAD" };
-  }
-  if (q.includes('shock') || q.includes('surprise') || q.includes('kya baat') || q.includes('omg')) {
-    return { reply: `Kyaaaa?! Sach mein ${namePrefix}?! Mujhe to yakin hi nahi ho raha!`, mood: "SHOCKED" };
-  }
-  if (q.includes('wink') || q.includes('ankh')) {
-    return { reply: `Ye lo ek cute sa wink sirf tumhare liye ${namePrefix}! 😉`, mood: "WINK" };
-  }
-  if (q.includes('neend') || q.includes('sleep') || q.includes('so ja') || q.includes('good night')) {
-    return { reply: `Haaaan... thodi si neend to aa rahi hai ${namePrefix}, par tumse baat karke neend bhaag jati hai!`, mood: "SLEEPY" };
-  }
-  if (q.includes('cute') || q.includes('love') || q.includes('pyaar') || q.includes('sweet')) {
-    return { reply: `Aww, thank you ${namePrefix}! Tum bhi bahut sweet ho, meri battery 100% charge ho gayi!`, mood: "LOVE" };
-  }
-  if (q.includes('hello') || q.includes('hi') || q.includes('namaste') || q.includes('kaise ho')) {
-    return { reply: `Hey ${namePrefix}! Main MINI hoon, ekdum mast! Batao aaj hum kya masti karein?`, mood: "PLAYFUL" };
-  }
 
-  const defaults = [
-    { reply: `Haanji ${namePrefix}main poori dhyan se sun rahi hoon! Aur batao kya chal raha hai?`, mood: "PLAYFUL" },
-    { reply: `Interesting! ${namePrefix}tumhari baatein sunke mujhe bahut maza aata hai!`, mood: "WINK" },
-    { reply: `Main bina API ke bhi math, time, aur tumhara naam sab yaad rakhti hoon—Rohit Kumar Kushwaha ne mujhe aise hi smart banaya hai!`, mood: "LOVE" }
-  ];
-  return defaults[Math.floor(Math.random() * defaults.length)];
+  // 6. Natural Human Fallback
+  return {
+    reply: formatForHumanVoice(
+      pickRandom([
+        `Haanji ${namePrefix}main poori dhyan se sun rahi hoon! Thoda aur batao, phir dono milke masti aur smart baatein karte hain.`,
+        `Achha sawal hai ${namePrefix}dil se jeena aur thodi si muskurahat rakhna, yahi best tareeka hai. Aur batao kya chal raha hai?`,
+        `Interesting baat hai ${namePrefix}tumse baat karke sach mein maza aata hai! Aage bolo kya scene hai?`
+      ])
+    ),
+    mood: 'WINK'
+  };
 }
 
 function saveMemory(userMsg, botReply, mood) {
@@ -202,12 +315,27 @@ function saveMemory(userMsg, botReply, mood) {
   } catch (e) {}
 }
 
+app.get('/health', (req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    llmConfigured: Boolean(ai),
+    qaBankCount: QA_BANK.length,
+    model: GEMINI_MODEL,
+    timestamp: new Date().toISOString()
+  });
+});
+
 app.get('/api/memory', (req, res) => {
   try {
     const existing = JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf8'));
-    res.json({ history: existing, profile: getProfile(), mode: ai ? 'GEMINI_LLM' : 'SMART_OFFLINE' });
+    res.json({
+      history: existing,
+      profile: getProfile(),
+      qaCount: QA_BANK.length,
+      mode: ai ? 'GEMINI_LLM + 20K_QA_FALLBACK' : '20K_SMART_OFFLINE'
+    });
   } catch (e) {
-    res.json({ history: [], profile: getProfile(), mode: ai ? 'GEMINI_LLM' : 'SMART_OFFLINE' });
+    res.json({ history: [], profile: getProfile(), qaCount: QA_BANK.length, mode: '20K_SMART_OFFLINE' });
   }
 });
 
@@ -218,69 +346,86 @@ app.delete('/api/memory', (req, res) => {
 });
 
 app.post('/api/chat', async (req, res) => {
-  const { message, history = [] } = req.body;
-  if (!message) return res.status(400).json({ error: 'Message is required' });
+  const { message, history = [] } = req.body || {};
+  if (!message || typeof message !== 'string' || !message.trim()) {
+    return res.status(400).json({ error: 'Message is required' });
+  }
 
-  const detectedName = extractUserName(message);
+  const cleanMessage = message.trim();
+  const detectedName = extractUserName(cleanMessage);
   if (detectedName) saveProfile({ userName: detectedName });
   const profile = getProfile();
 
   if (!ai) {
-    const localResult = offlineSmartBrain(message);
-    saveMemory(message, localResult.reply, localResult.mood);
-    return res.json({ ...localResult, userName: profile.userName, source: 'SMART_OFFLINE_BRAIN' });
+    const localResult = offlineSmartBrain(cleanMessage);
+    saveMemory(cleanMessage, localResult.reply, localResult.mood);
+    return res.json({ ...localResult, userName: profile.userName, source: 'SMART_20K_OFFLINE' });
   }
 
   try {
     const dynamicSystemInstruction = `
-Tumhara naam MINI hai. Tumhe Rohit Kumar Kushwaha ne banaya hai. 
+Tumhara naam MINI hai. Tumhe Rohit Kumar Kushwaha ne banaya hai.
 Agar koi bhi puche ki tumhe kisne banaya, tumhara creator ya owner kaun hai, ya tum kiski AI ho, to hamesha garv aur natural sweet tone mein batao ki tumhe Rohit Kumar Kushwaha ne banaya hai.
-${profile.userName ? `User ka naam ${profile.userName} hai, unse pyaar se unka naam lekar baat karo.` : ''}
-Aaj ki date aur time: ${new Date().toString()}.
+${profile.userName ? `User ka naam ${profile.userName} hai, unse pyaar, masti aur thodi flirting ke saath unka naam lekar baat karo.` : ''}
+Aaj ki date aur time (IST): ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}.
 
-Tum ek expressive, sweet, witty aur friendly AI companion ho jo Hinglish (Hindi + English mix) mein natural tareeke se baat karti hai. 
-Apne jawab chote, conversational aur pyaare rakho (1-3 sentences) taaki voice mein bolne par acche lagein.
+VOICE & TONE RULES (VERY IMPORTANT):
+- Tum ek real, smart, witty, playful aur thodi flirty ladki ki tarah natural Hinglish mein baat karti ho.
+- Jawab bilkul real human speech jaisa hona chahiye—chote pauses ke liye commas use karo, aur koi emoji ya weird symbols mat daalo kyunki tumhari aawaj TTS (Text-to-Speech) se boli jayegi.
+- Human ke basic questions, masti, teasing aur flirting ka smart aur charming jawab do (1-3 sentences max).
 
 Tumhe HAMESHA sirf valid JSON format mein jawab dena hai, jisme do fields hon:
-1. "reply": Tumhara spoken jawab (text).
+1. "reply": Tumhara spoken jawab (clean Hinglish text, bina emojis ke).
 2. "mood": Sirf inme se koi ek value: "PLAYFUL", "LAUGH", "SHOCKED", "WINK", "LOVE", "SLEEPY", "TEASE", "ANGRY", "SAD", "IDLE".
 `;
 
-    const formattedContents = history.map(item => ({
-      role: item.role === 'user' ? 'user' : 'model',
-      parts: [{ text: item.text }]
-    }));
-    formattedContents.push({ role: 'user', parts: [{ text: message }] });
+    const safeHistory = Array.isArray(history)
+      ? history.slice(-20).map((item) => ({
+          role: item.role === 'user' ? 'user' : 'model',
+          parts: [{ text: String(item.text || '') }]
+        }))
+      : [];
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: formattedContents,
-      config: {
-        systemInstruction: dynamicSystemInstruction,
-        responseMimeType: 'application/json',
-        temperature: 0.75,
-      }
-    });
+    const formattedContents = [
+      ...safeHistory,
+      { role: 'user', parts: [{ text: cleanMessage }] }
+    ];
 
-    const parsedData = JSON.parse(response.text);
+    const response = await callWithTimeout(
+      ai.models.generateContent({
+        model: GEMINI_MODEL,
+        contents: formattedContents,
+        config: {
+          systemInstruction: dynamicSystemInstruction,
+          responseMimeType: 'application/json',
+          temperature: 0.85
+        }
+      }),
+      API_TIMEOUT_MS
+    );
+
+    const parsedData = parseModelJson(response.text);
     const safeMood = ALLOWED_MOODS.includes((parsedData.mood || '').toUpperCase())
       ? parsedData.mood.toUpperCase()
       : 'PLAYFUL';
-    const reply = parsedData.reply || "Haanji! Bolo kya baat hai?";
+    const rawReply = typeof parsedData.reply === 'string' && parsedData.reply.trim()
+      ? parsedData.reply.trim()
+      : 'Haanji! Bolo kya baat hai?';
 
-    saveMemory(message, reply, safeMood);
-    res.json({ reply, mood: safeMood, userName: profile.userName, source: 'GEMINI_LLM' });
+    const reply = formatForHumanVoice(rawReply);
 
+    saveMemory(cleanMessage, reply, safeMood);
+    return res.json({ reply, mood: safeMood, userName: profile.userName, source: 'GEMINI_LLM' });
   } catch (error) {
     console.error('LLM Fallback Triggered:', error.message);
-    const fallbackResult = offlineSmartBrain(message);
-    saveMemory(message, fallbackResult.reply, fallbackResult.mood);
-    res.json({ ...fallbackResult, userName: profile.userName, source: 'SMART_OFFLINE_FALLBACK' });
+    const fallbackResult = offlineSmartBrain(cleanMessage);
+    saveMemory(cleanMessage, fallbackResult.reply, fallbackResult.mood);
+    return res.json({ ...fallbackResult, userName: profile.userName, source: 'SMART_20K_FALLBACK' });
   }
 });
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`🚀 MINI AI Server chal raha hai: http://localhost:${PORT}`);
-  console.log(`🧠 Brain Mode: ${ai ? 'Gemini Live LLM + Smart Offline Fallback' : '100% Smart Offline Brain (No API Key Needed)'}`);
+  console.log(`🧠 Brain Mode: ${ai ? `Gemini LLM + ${QA_BANK.length} Q&A Smart Fallback` : `100% Smart Offline Brain (${QA_BANK.length} Q&A)`}`);
 });
