@@ -26,7 +26,7 @@ const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
 const API_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS || 12000);
 
-// Load 20,000+ Q&A Bank into memory with fast lookup index
+// Load Q&A Bank into memory with fast lookup index
 let QA_BANK = [];
 const EXACT_QA_MAP = new Map();
 const TOKEN_INDEX = new Map();
@@ -37,19 +37,21 @@ const STOP_WORDS = new Set([
   'h', 'tha', 'thi', 'the', 'to', 'aur', 'ya', 'ek', 'ye', 'yeh', 'wo', 'woh',
   'is', 'us', 'unka', 'unki', 'unke', 'mera', 'meri', 'mere', 'tumhara', 'tumhari',
   'tumhare', 'apna', 'apni', 'apne', 'do', 'de', 'di', 'lo', 'le', 'li', 'kar',
-  'karke', 'karna', 'karne', 'kya', 'kyu', 'kyun', 'kab', 'kahan', 'kaun', 'yrr', 'yaar'
+  'karke', 'karna', 'karne', 'kya', 'kyu', 'kyun', 'kab', 'kahan', 'kaun', 'yrr', 'yaar', 'n'
 ]);
 
 const HINGLISH_REPLACEMENTS = [
+  [/\btmu\b/g, 'tum'],
   [/\bky\b/g, 'kya'],
   [/\bkyaa+\b/g, 'kya'],
+  [/\bksoch\b/g, 'kya soch'],
   [/\bbnwa\b|\bbnwao\b|\bbnwana\b/g, 'banwa'],
   [/\bkonsa\b|\bkonsi\b|\bkaunsa\b/g, 'kaun si'],
   [/\bnhi\b|\bnah\b|\bnaii\b/g, 'nahi'],
   [/\bpta\b|\bptaa\b/g, 'pata'],
   [/\bchl\b|\bchlta\b|\bchlti\b/g, 'chal'],
   [/\bsochti\b|\bsochta\b/g, 'soch'],
-  [/\bkr\b|\bkro\b|\bkri\b/g, 'kar']
+  [/\bkr\b|\bkro\b|\bkri\b|\bskti\b|\bskta\b/g, 'kar sakti']
 ];
 
 function normalizeText(str) {
@@ -77,7 +79,7 @@ function addToIndex(indexMap, key, idx) {
   if (!key) return;
   if (!indexMap.has(key)) indexMap.set(key, []);
   const bucket = indexMap.get(key);
-  if (bucket.length < 600 && !bucket.includes(idx)) {
+  if (bucket.length < 800 && !bucket.includes(idx)) {
     bucket.push(idx);
   }
 }
@@ -124,9 +126,11 @@ function loadQaBank() {
       });
 
       console.log(`📚 Loaded ${QA_BANK.length} Q&A entries into Smart Brain.`);
+    } else {
+      console.warn(`⚠️ QA bank file not found at: ${QA_BANK_FILE}`);
     }
   } catch (e) {
-    console.error('Failed to load qa_bank.json:', e.message);
+    console.error('❌ Failed to load qa_bank.json:', e.message);
   }
 }
 loadQaBank();
@@ -150,7 +154,6 @@ function pickRandom(list) {
   return list[Math.floor(Math.random() * list.length)];
 }
 
-// Make text sound natural for TTS / human voice (remove emojis/symbols that TTS reads awkwardly)
 function formatForHumanVoice(text) {
   return String(text || '')
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
@@ -200,28 +203,28 @@ function tryMathEval(msg) {
   return null;
 }
 
-function searchQaBank(msg, threshold = 0.45) {
+function searchQaBank(msg, threshold = 0.65) {
   const norm = normalizeText(msg);
   if (!norm || QA_BANK.length === 0) return null;
 
-  // 1. Exact match on normalized question or keyword
+  // 1. Exact match
   if (EXACT_QA_MAP.has(norm)) {
     const hit = EXACT_QA_MAP.get(norm);
-    return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL' };
+    console.log(`✅ Exact Matched: "${msg}" -> "${hit.q}" (Score: 1.00)`);
+    return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL', matchedQ: hit.q, score: 1 };
   }
 
   const tokens = getMeaningfulTokens(norm);
-  if (tokens.length === 0) return null;
+  if (tokens.length === 0) {
+    console.log(`❌ No meaningful tokens for: "${msg}"`);
+    return null;
+  }
 
   const candidateIndices = new Set();
   tokens.forEach((tok) => {
     const matches = TOKEN_INDEX.get(tok);
     if (matches) matches.forEach((idx) => candidateIndices.add(idx));
   });
-
-  if (KEYWORD_INDEX.has(norm)) {
-    KEYWORD_INDEX.get(norm).forEach((idx) => candidateIndices.add(idx));
-  }
 
   let bestIdx = -1;
   let bestScore = 0;
@@ -232,41 +235,15 @@ function searchQaBank(msg, threshold = 0.45) {
 
     const normQ = normalizeText(entry.q);
     const qTokens = getMeaningfulTokens(normQ);
-    const kwList = Array.isArray(entry.keywords) ? entry.keywords.map((k) => normalizeText(k)).filter(Boolean) : [];
+    if (qTokens.length === 0) continue;
 
-    let score = 0;
+    const qTokenSet = new Set(qTokens);
+    const overlap = tokens.filter((t) => qTokenSet.has(t)).length;
+    if (overlap === 0) continue;
 
-    // Substring match check
-    if (normQ && (normQ.includes(norm) || norm.includes(normQ))) {
-      score = Math.max(score, 0.82);
-    }
-
-    // Token overlap score
-    if (qTokens.length > 0) {
-      const qTokenSet = new Set(qTokens);
-      const overlap = tokens.filter((t) => qTokenSet.has(t)).length;
-      const union = new Set([...tokens, ...qTokens]).size;
-      if (overlap > 0 && union > 0) {
-        const jaccard = overlap / union;
-        const coverage = overlap / tokens.length;
-        score = Math.max(score, jaccard * 0.55 + coverage * 0.45);
-      }
-    }
-
-    // Keyword match boost
-    if (kwList.length > 0) {
-      let kwHits = 0;
-      for (const kw of kwList) {
-        if (norm === kw) {
-          score = Math.max(score, 0.9);
-        } else if (norm.includes(kw) || tokens.some((t) => kw.split(' ').includes(t))) {
-          kwHits++;
-        }
-      }
-      if (kwHits > 0) {
-        score = Math.max(score, Math.min(0.92, 0.5 + kwHits * 0.2));
-      }
-    }
+    const userCoverage = overlap / tokens.length;
+    const bankCoverage = overlap / qTokens.length;
+    const score = (userCoverage + bankCoverage) / 2;
 
     if (score > bestScore) {
       bestScore = score;
@@ -276,44 +253,15 @@ function searchQaBank(msg, threshold = 0.45) {
 
   if (bestIdx !== -1 && bestScore >= threshold) {
     const hit = QA_BANK[bestIdx];
-    return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL' };
+    console.log(`✅ Matched: "${msg}" -> "${hit.q}" (Score: ${bestScore.toFixed(2)})`);
+    return { reply: pickRandom(hit.replies), mood: hit.mood || 'PLAYFUL', matchedQ: hit.q, score: bestScore };
   }
 
+  console.log(`❌ No match for: "${msg}" (Best score: ${bestScore.toFixed(2)})`);
   return null;
 }
 
-function parseModelJson(rawText) {
-  if (!rawText || typeof rawText !== 'string') {
-    throw new Error('Empty response from Gemini');
-  }
-  const cleaned = rawText
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  return JSON.parse(cleaned);
-}
-
-function callWithTimeout(promise, ms) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`Gemini request timed out after ${ms}ms`));
-    }, ms);
-
-    promise
-      .then((val) => {
-        clearTimeout(timer);
-        resolve(val);
-      })
-      .catch((err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-  });
-}
-
-// Smart Offline Brain with 20,000+ Q&A + Live Time/Date/Math + Strict "Mujhe nhi pta" on unknown queries
+// Data-first Smart Brain: qa_bank.json + utility checks, otherwise "Mujhe nhi pta"
 function offlineSmartBrain(msg) {
   const q = msg.toLowerCase().trim();
   const profile = getProfile();
@@ -323,7 +271,7 @@ function offlineSmartBrain(msg) {
   if (detectedName) {
     saveProfile({ userName: detectedName });
     return {
-      reply: `Ooh ${detectedName}... ab to yeh naam seedha mere dil mein save ho gaya! Bhoolne ka to sawal hi nahi.`,
+      reply: `Ooh ${detectedName}... ab to yeh naam seedha mere dil mein save ho gaya!`,
       mood: 'LOVE',
       userName: detectedName
     };
@@ -332,22 +280,20 @@ function offlineSmartBrain(msg) {
   if (q.includes('mera naam kya') || q.includes('my name') || q.includes('mujhe janti ho') || q.includes('pehchanti ho')) {
     if (profile.userName) {
       return {
-        reply: `Haanji bilkul ${profile.userName}! Tumhara naam bhool jaana itna aasaan thodi hai mere liye.`,
+        reply: `Haanji bilkul ${profile.userName}!`,
         mood: 'WINK'
       };
     }
     return {
-      reply: `Abhi tak tumne apna naam nahi bataya hai! Bolo mera naam yeh hai, main turant yaad kar lungi.`,
-      mood: 'PLAYFUL'
+      reply: `Mujhe nhi pta`,
+      mood: 'IDLE'
     };
   }
-
-  const namePrefix = profile.userName ? `${profile.userName}, ` : '';
 
   // 2. Creator Identity
   if (q.includes('kisne banaya') || q.includes('creator') || q.includes('owner') || q.includes('kiski ai') || q.includes('banaya hai') || q.includes('rohit')) {
     return {
-      reply: `${namePrefix}mujhe Rohit Kumar Kushwaha ne banaya hai! Unhone mujhe smart, cute aur thoda sa naughty banakar tumhare paas bheja hai.`,
+      reply: `Mujhe Rohit Kumar Kushwaha ne banaya hai.`,
       mood: 'LOVE'
     };
   }
@@ -362,7 +308,7 @@ function offlineSmartBrain(msg) {
       timeZone: 'Asia/Kolkata'
     });
     return {
-      reply: `${namePrefix}abhi ${timeStr} ho rahe hain... itni der se kya soch rahe ho?`,
+      reply: `Abhi ${timeStr} ho rahe hain.`,
       mood: 'WINK'
     };
   }
@@ -377,7 +323,7 @@ function offlineSmartBrain(msg) {
       timeZone: 'Asia/Kolkata'
     });
     return {
-      reply: `${namePrefix}aaj ${dateStr} hai! Din to mast hai, bas tumhari thodi aur masti baaki hai.`,
+      reply: `Aaj ${dateStr} hai.`,
       mood: 'PLAYFUL'
     };
   }
@@ -386,24 +332,21 @@ function offlineSmartBrain(msg) {
   const mathAns = tryMathEval(msg);
   if (mathAns !== null) {
     return {
-      reply: `${namePrefix}iska jawab ${mathAns} hoga! Dekha, dimaag bhi tez hai aur style bhi.`,
+      reply: `Iska jawab ${mathAns} hoga.`,
       mood: 'WINK'
     };
   }
 
-  // 5. Search 20,000+ Human Q&A Dataset (similar/fuzzy match)
-  const bankHit = searchQaBank(msg, 0.45);
+  // 5. Search Q&A Dataset (strict match)
+  const bankHit = searchQaBank(msg, 0.65);
   if (bankHit) {
-    const personalizedReply = profile.userName && Math.random() > 0.45
-      ? `${profile.userName}, ${bankHit.reply.charAt(0).toLowerCase()}${bankHit.reply.slice(1)}`
-      : bankHit.reply;
     return {
-      reply: formatForHumanVoice(personalizedReply),
+      reply: formatForHumanVoice(bankHit.reply),
       mood: bankHit.mood
     };
   }
 
-  // 6. Data mein na mile to seedha "Mujhe nhi pta"
+  // 6. Not found in dataset -> "Mujhe nhi pta"
   return {
     reply: 'Mujhe nhi pta',
     mood: 'IDLE'
@@ -435,10 +378,10 @@ app.get('/api/memory', (req, res) => {
       history: existing,
       profile: getProfile(),
       qaCount: QA_BANK.length,
-      mode: ai ? 'GEMINI_LLM + 20K_QA_FALLBACK' : '20K_SMART_OFFLINE'
+      mode: 'QA_BANK_FIRST'
     });
   } catch (e) {
-    res.json({ history: [], profile: getProfile(), qaCount: QA_BANK.length, mode: '20K_SMART_OFFLINE' });
+    res.json({ history: [], profile: getProfile(), qaCount: QA_BANK.length, mode: 'QA_BANK_FIRST' });
   }
 });
 
@@ -448,87 +391,27 @@ app.delete('/api/memory', (req, res) => {
   res.json({ cleared: true });
 });
 
+// Data-first chat endpoint: uses qa_bank.json first, otherwise returns "Mujhe nhi pta"
 app.post('/api/chat', async (req, res) => {
-  const { message, history = [] } = req.body || {};
+  const { message } = req.body || {};
   if (!message || typeof message !== 'string' || !message.trim()) {
     return res.status(400).json({ error: 'Message is required' });
   }
 
   const cleanMessage = message.trim();
-  const detectedName = extractUserName(cleanMessage);
-  if (detectedName) saveProfile({ userName: detectedName });
   const profile = getProfile();
+  const result = offlineSmartBrain(cleanMessage);
 
-  if (!ai) {
-    const localResult = offlineSmartBrain(cleanMessage);
-    saveMemory(cleanMessage, localResult.reply, localResult.mood);
-    return res.json({ ...localResult, userName: profile.userName, source: 'SMART_20K_OFFLINE' });
-  }
-
-  try {
-    const dynamicSystemInstruction = `
-Tumhara naam MINI hai. Tumhe Rohit Kumar Kushwaha ne banaya hai.
-Agar koi bhi puche ki tumhe kisne banaya, tumhara creator ya owner kaun hai, ya tum kiski AI ho, to hamesha garv aur natural sweet tone mein batao ki tumhe Rohit Kumar Kushwaha ne banaya hai.
-${profile.userName ? `User ka naam ${profile.userName} hai, unse pyaar, masti aur thodi flirting ke saath unka naam lekar baat karo.` : ''}
-Aaj ki date aur time (IST): ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}.
-
-VOICE & TONE RULES (VERY IMPORTANT):
-- Tum ek real, smart, witty, playful aur thodi flirty ladki ki tarah natural Hinglish mein baat karti ho.
-- Jawab bilkul real human speech jaisa hona chahiye—chote pauses ke liye commas use karo, aur koi emoji ya weird symbols mat daalo kyunki tumhari aawaj TTS (Text-to-Speech) se boli jayegi.
-- Human ke basic questions, masti, teasing aur flirting ka smart aur charming jawab do (1-3 sentences max).
-
-Tumhe HAMESHA sirf valid JSON format mein jawab dena hai, jisme do fields hon:
-1. "reply": Tumhara spoken jawab (clean Hinglish text, bina emojis ke).
-2. "mood": Sirf inme se koi ek value: "PLAYFUL", "LAUGH", "SHOCKED", "WINK", "LOVE", "SLEEPY", "TEASE", "ANGRY", "SAD", "IDLE".
-`;
-
-    const safeHistory = Array.isArray(history)
-      ? history.slice(-20).map((item) => ({
-          role: item.role === 'user' ? 'user' : 'model',
-          parts: [{ text: String(item.text || '') }]
-        }))
-      : [];
-
-    const formattedContents = [
-      ...safeHistory,
-      { role: 'user', parts: [{ text: cleanMessage }] }
-    ];
-
-    const response = await callWithTimeout(
-      ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: formattedContents,
-        config: {
-          systemInstruction: dynamicSystemInstruction,
-          responseMimeType: 'application/json',
-          temperature: 0.85
-        }
-      }),
-      API_TIMEOUT_MS
-    );
-
-    const parsedData = parseModelJson(response.text);
-    const safeMood = ALLOWED_MOODS.includes((parsedData.mood || '').toUpperCase())
-      ? parsedData.mood.toUpperCase()
-      : 'PLAYFUL';
-    const rawReply = typeof parsedData.reply === 'string' && parsedData.reply.trim()
-      ? parsedData.reply.trim()
-      : 'Mujhe nhi pta';
-
-    const reply = formatForHumanVoice(rawReply);
-
-    saveMemory(cleanMessage, reply, safeMood);
-    return res.json({ reply, mood: safeMood, userName: profile.userName, source: 'GEMINI_LLM' });
-  } catch (error) {
-    console.error('LLM Fallback Triggered:', error.message);
-    const fallbackResult = offlineSmartBrain(cleanMessage);
-    saveMemory(cleanMessage, fallbackResult.reply, fallbackResult.mood);
-    return res.json({ ...fallbackResult, userName: profile.userName, source: 'SMART_20K_FALLBACK' });
-  }
+  saveMemory(cleanMessage, result.reply, result.mood);
+  return res.json({
+    ...result,
+    userName: profile.userName,
+    source: result.reply === 'Mujhe nhi pta' ? 'NOT_IN_QA_BANK' : 'QA_BANK'
+  });
 });
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`MINI AI Server chal raha hai`);
-  console.log(` Brain Mode: ${ai ? `Gemini LLM + ${QA_BANK.length} Q&A Smart Fallback` : `100% Smart Offline Brain (${QA_BANK.length} Q&A)`}`);
+  console.log(`🚀 MINI AI Server chal raha hai: http://localhost:${PORT}`);
+  console.log(`📚 Dataset entries loaded: ${QA_BANK.length} (Mode: QA_BANK_FIRST)`);
 });
